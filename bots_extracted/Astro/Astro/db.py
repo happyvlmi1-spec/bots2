@@ -263,6 +263,22 @@ def _migrate(c):
     """Авто-миграция: добавляет недостающие столбцы в старую БД."""
     def cols(table):
         return {r["name"] for r in c.execute("PRAGMA table_info(" + table + ")")}
+    # --- ОБЩАЯ БАЗА (Telegram + MAX + VK) -------------------------------
+    # Если бот подключён к общей базе, колонка users.sub_until может быть
+    # НЕ создана (схему создал MAX/VK-бот через таблицу subscriptions).
+    # Тогда подписки из subscriptions копируются в sub_until при каждом
+    # чтении — все три бота видят одинаковый срок подписки пользователя.
+    if "subscriptions" in {r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}:
+        try:
+            c.execute(
+                "UPDATE users SET sub_until=("
+                "  SELECT MAX(s.until, COALESCE(users.sub_until,0))"
+                "  FROM subscriptions s WHERE s.user_id=users.user_id)"
+                " WHERE EXISTS (SELECT 1 FROM subscriptions s"
+                "   WHERE s.user_id=users.user_id AND s.until > COALESCE(users.sub_until,0))")
+        except sqlite3.OperationalError:
+            pass
     have = cols("users")
     for name, ddl in _EXPECTED_USER_COLS.items():
         if name not in have:
@@ -1060,23 +1076,61 @@ def purchase_unlock(user_id, kind, ref, price, note=""):
                        (user_id,)).fetchone()
         return {"ok": True, "balance": (br["balance"] if br else 0) or 0}
 
+def _cache_cols(c):
+    """Кэш-колонки в общей базе: TG-схема (key/created_at) или MAX/VK
+    (cache_key/updated_at). Кеш инвалидируется при смене пути к БД."""
+    global _CACHE_COLPAIR, _CACHE_COLPATH
+    if _CACHE_COLPAIR is None or _CACHE_COLPATH != _PATH:
+        names = {r[1] for r in c.execute("PRAGMA table_info(ai_cache)")}
+        if "cache_key" in names:
+            _CACHE_COLPAIR = ("cache_key", "updated_at")
+        else:
+            _CACHE_COLPAIR = ("key", "created_at")
+        _CACHE_COLPATH = _PATH
+    return _CACHE_COLPAIR
+
+
+_CACHE_COLPAIR = None
+_CACHE_COLPATH = None
+
+
 def cache_get(key):
-    with _LOCK, _conn() as c:
-        r = c.execute("SELECT value FROM ai_cache WHERE key=?",
-                      (key,)).fetchone()
-        return r["value"] if r else None
+    for _retry in range(2):
+        try:
+            with _LOCK, _conn() as c:
+                kcol, _ = _cache_cols(c)
+                r = c.execute("SELECT value FROM ai_cache WHERE %s=?" % kcol,
+                              (key,)).fetchone()
+                return r["value"] if r else None
+        except sqlite3.OperationalError:
+            global _CACHE_COLPAIR
+            _CACHE_COLPAIR = None  # схема сменилась (миграция другой платформы)
+    raise
 
 
 def cache_set(key, value):
     with _LOCK, _conn() as c:
-        c.execute("INSERT OR REPLACE INTO ai_cache(key,value,created_at) "
-                  "VALUES(?,?,?)", (key, value, int(time.time())))
+        kcol, tcol = _cache_cols(c)
+        try:
+            c.execute("INSERT OR REPLACE INTO ai_cache(%s,value,%s) "
+                      "VALUES(?,?,?)" % (kcol, tcol),
+                      (key, value, int(time.time())))
+        except sqlite3.OperationalError:
+            # старая TG-таблица в общей базе уже мигрирована VK-ботом -> retry
+            global _CACHE_COLPAIR
+            _CACHE_COLPAIR = None
+            kcol, tcol = _cache_cols(c)
+            c.execute("INSERT OR REPLACE INTO ai_cache(%s,value,%s) "
+                      "VALUES(?,?,?)" % (kcol, tcol),
+                      (key, value, int(time.time())))
 
 
 def cache_clear(prefix=""):
     with _LOCK, _conn() as c:
+        kcol, _ = _cache_cols(c)
         if prefix:
-            c.execute("DELETE FROM ai_cache WHERE key LIKE ?", (prefix + "%",))
+            c.execute("DELETE FROM ai_cache WHERE %s LIKE ?" % kcol,
+                      (prefix + "%",))
         else:
             c.execute("DELETE FROM ai_cache")
 
@@ -1088,9 +1142,25 @@ def cache_clear(prefix=""):
 def sub_until_ts(user_id):
     u = get_user(user_id)
     try:
-        return int((u or {}).get("sub_until") or 0)
+        own = int((u or {}).get("sub_until") or 0)
     except Exception:
-        return 0
+        own = 0
+    # Общая база (VK/MAX-боты пишут подписку в таблицу subscriptions):
+    # берём максимум из обеих колонок, чтобы подписка, купленная в любом
+    # мессенджере, действовала и здесь.
+    try:
+        with _LOCK:
+            c = _conn()
+            has = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='subscriptions'").fetchone()
+            if has:
+                r = c.execute("SELECT until FROM subscriptions WHERE user_id=?",
+                              (user_id,)).fetchone()
+                if r and int(r[0] or 0) > own:
+                    own = int(r[0] or 0)
+    except Exception:
+        pass
+    return own
 
 
 def is_sub(user_id):

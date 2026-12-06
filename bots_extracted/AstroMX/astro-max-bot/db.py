@@ -67,12 +67,20 @@ def has_unlock(uid,kind,ref='self'):
  return bool(conn().execute('SELECT 1 FROM unlocks WHERE user_id=? AND kind=? AND ref=?',(uid,kind,str(ref))).fetchone())
 def grant_unlock(uid,kind,ref='self'):
  with LOCK,conn() as c:c.execute('INSERT OR IGNORE INTO unlocks(user_id,kind,ref,created_at) VALUES(?,?,?,?)',(uid,kind,str(ref),int(time.time())))
+def _legacy_sub(uid):
+ # Общая база: Telegram-бот хранит подписку в users.sub_until — учитываем её.
+ try:
+  r=conn().execute('SELECT sub_until FROM users WHERE user_id=?',(uid,)).fetchone()
+  return int(r[0] or 0) if r and r[0] else 0
+ except Exception:
+  return 0
 def is_sub(uid):
- r=conn().execute('SELECT until FROM subscriptions WHERE user_id=?',(uid,)).fetchone();return bool(r and int(r[0]or 0)>int(time.time()))
+ r=conn().execute('SELECT until FROM subscriptions WHERE user_id=?',(uid,)).fetchone();return max(int(r[0]or 0) if r else 0,_legacy_sub(uid))>int(time.time())
 def grant_sub(uid,days=30):
- until=int(time.time())+int(days)*86400
  with LOCK,conn() as c:
-  old=c.execute('SELECT until FROM subscriptions WHERE user_id=?',(uid,)).fetchone();base=max(int(time.time()),int(old[0])) if old else int(time.time());until=base+int(days)*86400;c.execute('INSERT OR REPLACE INTO subscriptions(user_id,until) VALUES(?,?)',(uid,until))
+  old=c.execute('SELECT until FROM subscriptions WHERE user_id=?',(uid,)).fetchone();base=max(int(time.time()),int(old[0]) if old else 0,_legacy_sub(uid));until=base+int(days)*86400;c.execute('INSERT OR REPLACE INTO subscriptions(user_id,until) VALUES(?,?)',(uid,until))
+  try:c.execute('UPDATE users SET sub_until=? WHERE user_id=? AND COALESCE(sub_until,0)< ?',(until,uid,until))
+  except Exception:pass
  return until
 
 
@@ -92,7 +100,7 @@ def get_main_partner(uid):
  r=conn().execute('SELECT partner_id FROM main_partners WHERE owner_id=?',(uid,)).fetchone();return partner(r[0]) if r else None
 def referrals(uid):return conn().execute('SELECT COUNT(*) FROM users WHERE referred_by=?',(uid,)).fetchone()[0]
 def sub_until(uid):
- r=conn().execute('SELECT until FROM subscriptions WHERE user_id=?',(uid,)).fetchone();return int(r[0]) if r else 0
+ r=conn().execute('SELECT until FROM subscriptions WHERE user_id=?',(uid,)).fetchone();return max(int(r[0]) if r else 0,_legacy_sub(uid))
 
 
 def set_daily_hour(uid,hour):
