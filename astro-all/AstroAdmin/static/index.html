@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AstroAdmin</title>
+<style>
+:root{--bg:#0f1220;--card:#1a1f35;--acc:#7c6cf0;--txt:#e8eaf6;--mut:#8b93b8;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--txt);font-family:'Segoe UI',Arial,sans-serif}
+header{display:flex;align-items:center;gap:16px;padding:14px 24px;background:var(--card);border-bottom:1px solid #2a3052}
+header h1{font-size:20px;color:var(--acc)}
+nav button{background:none;border:none;color:var(--mut);font-size:15px;padding:8px 14px;cursor:pointer;border-radius:8px}
+nav button.active,nav button:hover{color:var(--txt);background:#242b4d}
+main{padding:24px;max-width:1200px;margin:0 auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;margin-bottom:20px}
+.card{background:var(--card);border:1px solid #2a3052;border-radius:14px;padding:18px}
+.card .num{font-size:30px;font-weight:700;color:var(--acc)}
+.card .lbl{color:var(--mut);font-size:13px;margin-top:4px}
+table{width:100%;border-collapse:collapse;background:var(--card);border-radius:12px;overflow:hidden;font-size:13px}
+th,td{padding:8px 10px;text-align:left;border-bottom:1px solid #2a3052}
+th{background:#242b4d;color:var(--mut);font-weight:600}
+tr:hover td{background:#20264a}
+.toolbar{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+input,select{background:var(--card);border:1px solid #2a3052;color:var(--txt);padding:8px 12px;border-radius:8px;font-size:14px}
+button.btn{background:var(--acc);border:none;color:#fff;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px}
+button.btn.warn{background:#b45309}.btn.bad{background:#b91c1c}.btn.ok{background:#15803d}
+.tag{padding:2px 8px;border-radius:20px;font-size:12px;background:#242b4d}
+.tag.tg{color:#5eb5f7}.tag.vk{color:#6cf}.tag.max{color:#c79bff}
+h2{margin-bottom:14px;font-size:17px}
+.muted{color:var(--mut);font-size:12px}
+#toast{position:fixed;bottom:20px;right:20px;background:var(--card);border:1px solid var(--acc);padding:12px 18px;border-radius:10px;display:none}
+.scroll{overflow-x:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>🔮 AstroAdmin</h1>
+  <nav>
+    <button data-tab="dash" class="active">Дашборд</button>
+    <button data-tab="users">Пользователи</button>
+    <button data-tab="pay">Оплаты</button>
+    <button data-tab="cache">AI кэш</button>
+  </nav>
+</header>
+<main>
+  <section id="tab-dash"><div class="grid" id="stats"></div><div id="rev"></div></section>
+
+  <section id="tab-users" style="display:none">
+    <div class="toolbar">
+      <input id="uq" placeholder="Поиск: ID / имя / username" style="min-width:260px">
+      <select id="upl"><option value="">Все платформы</option><option value="telegram">Telegram</option><option value="vk">VK</option><option value="max">MAX</option></select>
+      <button class="btn" onclick="loadUsers()">Найти</button>
+    </div>
+    <div class="scroll"><table id="utab"></table></div>
+    <p class="muted" id="ucount"></p>
+  </section>
+
+  <section id="tab-pay" style="display:none">
+    <h2>VK Pay</h2><div class="scroll"><table id="pvt"></table></div>
+    <h2 style="margin-top:24px">Telegram Stars</h2><div class="scroll"><table id="ptg"></table></div>
+    <h2 style="margin-top:24px">Разовые разблокировки</h2><div class="scroll"><table id="pul"></table></div>
+  </section>
+
+  <section id="tab-cache" style="display:none">
+    <h2>Кэш AI-прогнозов (общий для 3 ботов)</h2>
+    <div class="scroll"><table id="ctab"></table></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+const $=s=>document.querySelector(s);
+async function api(path,opt){
+  const r=await fetch(path,opt);
+  if(r.status===401){alert('Нужен логин (admin / пароль из .env)');location.reload();throw 0}
+  return r.json();
+}
+function toast(t){$('#toast').textContent=t;$('#toast').style.display='block';setTimeout(()=>$('#toast').style.display='none',2500)}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
+  document.querySelectorAll('main section').forEach(s=>s.style.display='none');
+  $('#tab-'+b.dataset.tab).style.display='block';
+});
+function card(n,l){return `<div class="card"><div class="num">${n??'—'}</div><div class="lbl">${l}</div></div>`}
+async function loadDash(){
+  const d=await api('/api/dashboard');
+  let h=card(d.users_total,'Всего пользователей')+card(d.users_new_7d,'Новые за 7 дней')+card(d.users_new_30d,'Новые за 30 дней')
+     +card(d.subs_active,'Активные подписки')+card(d.subs_expiring_30 ?? d.subs_expiring_3d,'Истекают (3 дн.)')
+     +card(d.banned,'Забанено')+card(d.ai_cache_rows,'Прогнозов в кэше')+card(d.total_balance,'Суммарный баланс')
+     +card(d.partners,'Партнёров (рефералы)')+card(d.db_size_mb+' MB','Размер базы');
+  $('#stats').innerHTML=h;
+  let r='<h2 style="margin-top:20px">Выручка по источникам</h2><div class="grid">';
+  for(const [src,st] of Object.entries(d.revenue||{})){
+    for(const [status,v] of Object.entries(st))
+      r+=`<div class="card"><div class="num">${v.sum}</div><div class="lbl">${src} · ${status} · ${v.count} шт.</div></div>`;
+  }
+  $('#rev').innerHTML=r+'</div>';
+}
+function esc(s){return String(s??'').replace(/[<>]/g,'')}
+function tbl(el,items,actions){
+  if(!items.length){el.innerHTML='<tr><td class="muted">нет данных</td></tr>';return}
+  const keys=Object.keys(items[0]).slice(0,10);
+  let h='<tr>'+keys.map(k=>`<th>${k}</th>`).join('')+(actions?'<th></th>':'')+'</tr>';
+  for(const it of items){
+    h+='<tr>'+keys.map(k=>`<td>${esc(typeof it[k]==='string'&&it[k].length>80?it[k].slice(0,80)+'…':it[k])}</td>`).join('')
+      +(actions?`<td>${actions(it)}</td>`:'')+'</tr>';
+  }
+  el.innerHTML=h;
+}
+async function loadUsers(){
+  const d=await api(`/api/users?q=${encodeURIComponent($('#uq').value)}&platform=${$('#upl').value}&limit=200`);
+  tbl($('#utab'),d.items,u=>{
+    const p=(u.platform||'').toLowerCase();
+    return `<span class="tag ${p.startsWith('tg')||p==='telegram'?'tg':p}">${esc(u.platform||'?')}</span> `+
+      `<button class="btn ok" onclick="ext(${u.id})">+30д</button> `+
+      `<button class="btn warn" onclick="cancelS(${u.id})">стоп</button> `+
+      `<button class="btn bad" onclick="banU(${u.id},${u.banned?0:1})">${u.banned?'разбан':'бан'}</button>`;
+  });
+  $('#ucount').textContent=`Найдено: ${d.total}`;
+}
+async function ext(id){await api(`/api/users/${id}/extend?days=30`,{method:'POST'});toast('Подписка продлена на 30 дней');loadUsers()}
+async function cancelS(id){if(confirm('Снять подписку?')){await api(`/api/users/${id}/cancel`,{method:'POST'});toast('Подписка снята');loadUsers()}}
+async function banU(id,on){await api(`/api/users/${id}/ban?on=${on}`,{method:'POST'});toast(on?'Забанен':'Разбанен');loadUsers()}
+async function loadPay(){
+  const d=await api('/api/payments');
+  tbl($('#pvt'),d.vk);tbl($('#ptg'),d.tg);tbl($('#pul'),d.unlocks);
+}
+async function loadCache(){const d=await api('/api/cache');tbl($('#ctab'),d.items)}
+loadDash();loadUsers();loadPay();loadCache();
+setInterval(loadDash,60000);
+</script>
+</body>
+</html>

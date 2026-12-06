@@ -1,0 +1,11 @@
+[Unit]
+Description=ASTRO bot for MAX
+After=network-online.target
+[Service]
+WorkingDirectory=/opt/astro-max
+EnvironmentFile=/opt/astro-max/.env
+ExecStart=/opt/astro-max/venv/bin/python /opt/astro-max/bot_max.py
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
