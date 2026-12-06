@@ -91,9 +91,31 @@ CREATE TABLE IF NOT EXISTS vk_payments(
 """
 
 
+def _migrate_ai_cache(c):
+    """Совместимость со СТАРЫМИ схемами ai_cache:
+    • Telegram-бот создавал таблицу с колонками key/value/created_at;
+    • MAX-бот — с cache_key/value/updated_at (без content_hash).
+    Приводим к единой схеме cache_key/value/updated_at/content_hash, ничего
+    не теряя. Вызывается ДО createscript(SCHEMA) и после него (идемпотентно)."""
+    exists = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_cache'").fetchone()
+    if not exists:
+        return
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(ai_cache)")}
+    if "cache_key" not in cols and "key" in cols:
+        c.execute("ALTER TABLE ai_cache RENAME COLUMN key TO cache_key")
+        cols.discard("key"); cols.add("cache_key")
+    if "updated_at" not in cols and "created_at" in cols:
+        c.execute("ALTER TABLE ai_cache RENAME COLUMN created_at TO updated_at")
+        cols.discard("created_at"); cols.add("updated_at")
+    if "content_hash" not in cols:
+        c.execute("ALTER TABLE ai_cache ADD COLUMN content_hash TEXT")
+
+
 def init():
     os.makedirs(os.path.dirname(os.path.abspath(PATH)) or ".", exist_ok=True)
     with LOCK, conn() as c:
+        # сначала миграция старой TG/MAX-таблицы, чтобы индекс SCHEMA не падал
+        _migrate_ai_cache(c)
         c.executescript(SCHEMA)
         have = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
         cols = {
@@ -112,6 +134,25 @@ def init():
         for name, ddl in cols.items():
             if name not in have:
                 c.execute("ALTER TABLE users ADD COLUMN " + name + " " + ddl)
+        # Совместимость со СТАРЫМИ схемами ai_cache (если база уже создавалась
+        # Telegram-ботом с колонками key/value/created_at или MAX-ботом без
+        # content_hash): добавляем недостающие колонки и строим зеркальные
+        # индексы, чтобы все три бота читали/писали одну и ту же таблицу.
+        try:
+            cache_cols = {r["name"] for r in c.execute("PRAGMA table_info(ai_cache)")}
+            if "cache_key" not in cache_cols and "key" in cache_cols:
+                # старая TG-схема: переименовываем key -> cache_key, created_at -> updated_at
+                c.execute("ALTER TABLE ai_cache RENAME COLUMN key TO cache_key")
+                if "created_at" in cache_cols and "updated_at" not in cache_cols:
+                    c.execute("ALTER TABLE ai_cache RENAME COLUMN created_at TO updated_at")
+                cache_cols = {r["name"] for r in c.execute("PRAGMA table_info(ai_cache)")}
+            if "content_hash" not in cache_cols:
+                c.execute("ALTER TABLE ai_cache ADD COLUMN content_hash TEXT")
+            # зеркальный индекс под старый TG-запрос WHERE key=? (если колонка key осталась)
+            if "key" in cache_cols:
+                c.execute("CREATE INDEX IF NOT EXISTS idx_cache_key_legacy ON ai_cache(key)")
+        except sqlite3.OperationalError:
+            pass
         try:
             c.execute("CREATE INDEX IF NOT EXISTS idx_cache_content ON ai_cache(content_hash)")
         except sqlite3.OperationalError:
@@ -291,22 +332,44 @@ def grant_unlock(uid, kind, ref="self"):
                   (uid, kind, str(ref), int(time.time())))
 
 
+def _legacy_sub_until(uid):
+    """Поддержка старой Telegram-схемы: там подписка лежала в users.sub_until."""
+    try:
+        r = conn().execute("PRAGMA table_info(users)").fetchall()
+        if "sub_until" not in {x["name"] for x in r}:
+            return 0
+        row = conn().execute("SELECT sub_until FROM users WHERE user_id=?", (uid,)).fetchone()
+        return int(row[0] or 0) if row and row[0] else 0
+    except Exception:
+        return 0
+
+
 def is_sub(uid):
+    now = int(time.time())
     r = conn().execute("SELECT until FROM subscriptions WHERE user_id=?", (uid,)).fetchone()
-    return bool(r and int(r[0] or 0) > int(time.time()))
+    if r and int(r[0] or 0) > now:
+        return True
+    return _legacy_sub_until(uid) > now
 
 
 def sub_until(uid):
     r = conn().execute("SELECT until FROM subscriptions WHERE user_id=?", (uid,)).fetchone()
-    return int(r[0]) if r else 0
+    return max(_legacy_sub_until(uid), int(r[0] or 0) if r else 0)
 
 
 def grant_sub(uid, days=30):
     with LOCK, conn() as c:
         old = c.execute("SELECT until FROM subscriptions WHERE user_id=?", (uid,)).fetchone()
-        base = max(int(time.time()), int(old[0])) if old else int(time.time())
+        base = max(int(time.time()), int(old[0]) if old else 0, _legacy_sub_until(uid))
         until = base + int(days) * 86400
         c.execute("INSERT OR REPLACE INTO subscriptions(user_id,until) VALUES(?,?)", (uid, until))
+        # синхронизируем со старой TG-колонкой, если она существует
+        try:
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
+            if "sub_until" in cols:
+                c.execute("UPDATE users SET sub_until=? WHERE user_id=?", (until, uid))
+        except sqlite3.OperationalError:
+            pass
         return until
 
 
